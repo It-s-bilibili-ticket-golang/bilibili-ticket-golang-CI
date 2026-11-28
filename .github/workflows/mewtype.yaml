@@ -16,6 +16,10 @@ on:
         description: Expire seven days after the workflow starts
         type: boolean
         default: false
+      fail_fast:
+        description: Cancel remaining platform builds on the first failure
+        type: boolean
+        default: false
       upload_target:
         description: Distribution target
         type: choice
@@ -26,6 +30,7 @@ on:
           - telegram-only
           - both
           - artifact-only
+          - validate-only
 
 permissions:
   contents: read
@@ -86,7 +91,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 120 }}
     strategy:
-      fail-fast: false
+      fail-fast: ${{ inputs.fail_fast }}
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -151,6 +156,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
+
+      - name: Save the native Linux build environment
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          echo "MEWTYPE_NATIVE_PATH=$PATH" >> "$GITHUB_ENV"
 
       - name: Set up Rust and patched LLVM 23
         if: ${{ matrix.target != 'x86_64-apple-darwin' }}
@@ -329,6 +339,11 @@ jobs:
 
           export LYRA_BIN="$PWD/../lyra/target/release/lyra$EXE_EXT"
 
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Lyra uses its explicit LLVM SDK; native dependencies use the host toolchain.
+            export PATH="${MEWTYPE_NATIVE_PATH:?}" CC=/usr/bin/gcc CXX=/usr/bin/g++
+          fi
+
           mkdir -p ../dist/bin ../dist/assets
           bash tooling/build-lyra.sh "$TARGET" controller \
             "../dist/bin/controller$EXE_EXT"
@@ -339,7 +354,16 @@ jobs:
             -czf "../dist/assets/mewtype-${PLATFORM}-${VERSION}.tar.gz" \
             "controller$EXE_EXT" "worker$EXE_EXT"
 
+      - name: Show BoringSSL CMake errors on Linux
+        if: ${{ failure() && runner.os == 'Linux' }}
+        run: |
+          if [[ -d source/target ]]; then
+            find source/target -type f -path '*/btls-sys-*/out/build/CMakeFiles/CMakeConfigureLog.yaml' \
+              -exec grep -Eh 'fatal error:|error:|undefined reference|CMAKE_HAVE_LIBC_PTHREAD' {} + || true
+          fi
+
       - uses: actions/upload-artifact@v5
+        if: ${{ inputs.upload_target != 'validate-only' }}
         with:
           name: mewtype-${{ matrix.platform }}
           path: dist/assets/*.tar.gz
@@ -347,7 +371,7 @@ jobs:
 
   publish:
     needs: [resolve, build]
-    if: ${{ inputs.upload_target != 'artifact-only' }}
+    if: ${{ inputs.upload_target == 'release-only' || inputs.upload_target == 'telegram-only' || inputs.upload_target == 'both' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
