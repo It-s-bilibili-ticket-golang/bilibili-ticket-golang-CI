@@ -16,10 +16,6 @@ on:
         description: Expire seven days after the workflow starts
         type: boolean
         default: false
-      fail_fast:
-        description: Cancel remaining platform builds on the first failure
-        type: boolean
-        default: false
       upload_target:
         description: Distribution target
         type: choice
@@ -35,6 +31,9 @@ on:
 permissions:
   contents: read
 
+env:
+  SOURCE_REPOSITORY: It-s-bilibili-ticket-golang/bilibili-ticket-mewtype
+
 jobs:
   resolve:
     runs-on: ubuntu-24.04
@@ -43,12 +42,13 @@ jobs:
       actions: read
     outputs:
       revision: ${{ steps.metadata.outputs.revision }}
+      subject: ${{ steps.metadata.outputs.subject }}
       version: ${{ steps.metadata.outputs.version }}
       release_epoch: ${{ steps.metadata.outputs.release_epoch }}
     steps:
       - uses: actions/checkout@v5
         with:
-          repository: It-s-bilibili-ticket-golang/bilibili-ticket-mewtype
+          repository: ${{ env.SOURCE_REPOSITORY }}
           ref: ${{ inputs.source_ref }}
           token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
           persist-credentials: false
@@ -64,6 +64,7 @@ jobs:
           set -euo pipefail
 
           revision="$(git rev-parse HEAD)"
+          subject="$(git log -1 --format=%s | tr -d '\r')"
           version="${INPUT_TAG:-nightly+${revision:0:7}}"
           if [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
              ! git check-ref-format "refs/tags/$version"; then
@@ -82,6 +83,7 @@ jobs:
 
           {
             echo "revision=$revision"
+            printf 'subject=%s\n' "${subject//$'\n'/ }"
             echo "version=$version"
             echo "release_epoch=$release_epoch"
           } >> "$GITHUB_OUTPUT"
@@ -91,7 +93,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 120 }}
     strategy:
-      fail-fast: ${{ inputs.fail_fast }}
+      fail-fast: true
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -134,7 +136,7 @@ jobs:
       - name: Check out Mewtype
         uses: actions/checkout@v5
         with:
-          repository: It-s-bilibili-ticket-golang/bilibili-ticket-mewtype
+          repository: ${{ env.SOURCE_REPOSITORY }}
           ref: ${{ needs.resolve.outputs.revision }}
           token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
           persist-credentials: false
@@ -403,28 +405,34 @@ jobs:
           } > release-notes.md
 
       - name: Publish GitHub Release
+        id: release
         if: ${{ inputs.upload_target == 'release-only' || inputs.upload_target == 'both' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          flags=()
+          flags=(
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "Mewtype $VERSION"
+            --notes-file release-notes.md
+          )
           if [[ "$VERSION" == nightly+* ]]; then
             flags+=(--prerelease)
           fi
 
-          gh release create "$VERSION" release-assets/*.tar.gz \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Mewtype $VERSION" \
-            --notes-file release-notes.md \
-            "${flags[@]}"
+          release_url="$(gh release create "$VERSION" release-assets/*.tar.gz "${flags[@]}")"
+          printf 'url=%s\n' "$release_url" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$release_url"
 
       - name: Publish to Telegram
         if: ${{ inputs.upload_target == 'telegram-only' || inputs.upload_target == 'both' }}
         shell: bash
         env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_COMMIT_SUBJECT: ${{ needs.resolve.outputs.subject }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
@@ -433,10 +441,38 @@ jobs:
           : "${TELEGRAM_CHAT_ID:?Missing TELEGRAM_CHAT_ID}"
 
           api="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
-          message="$(printf 'Mewtype %s\n\n' "$VERSION"; cat release-notes.md)"
+          if [[ -n "$RELEASE_URL" ]]; then
+            link="$RELEASE_URL"
+            link_label="View Release"
+          else
+            link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            link_label="View Build"
+          fi
+
+          expires_at=""
+          if [[ -n "$RELEASE_EPOCH" ]]; then
+            expires_at="$(date -u -d "@$((RELEASE_EPOCH + 604800))" '+%Y-%m-%d %H:%M:%S UTC')"
+          fi
+
+          message="$(jq -nr \
+            --arg year "$(date -u +%Y)" \
+            --arg repo "$SOURCE_REPOSITORY" --arg ref "$SOURCE_REF" \
+            --arg tag "$VERSION" --arg subject "$SOURCE_COMMIT_SUBJECT" \
+            --arg expires_at "$expires_at" --arg link "$link" --arg label "$link_label" '
+              def tg_html: @html | gsub("&apos;"; "&#39;");
+              "🚀 <b>New Build</b> #beta #release #\($year)\n\n"
+              + "📦 <b>Repo:</b> <code>\($repo | tg_html)</code>\n"
+              + "🌿 <b>Ref:</b> <code>\($ref | tg_html)</code>\n"
+              + "🏷️ <b>Tag:</b> <code>\($tag | tg_html)</code>\n"
+              + "📝 \($subject[:512] | tg_html)\n"
+              + (if $expires_at == "" then "" else "⏳ Expires: \($expires_at | tg_html)\n" end)
+              + "🔗 <a href=\"\($link | tg_html)\">\($label)</a>"
+            ')"
 
           curl --fail --silent --show-error \
             --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode 'parse_mode=HTML' \
+            --data-urlencode 'link_preview_options={"is_disabled":true}' \
             --data-urlencode "text=$message" \
             "$api/sendMessage" | jq -e '.ok == true' >/dev/null
 
