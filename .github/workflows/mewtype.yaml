@@ -1,0 +1,424 @@
+name: Build and release Mewtype
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Source branch, tag, or commit
+        type: string
+        required: true
+        default: main
+      tag:
+        description: Release tag. Leave empty for nightly+<short SHA>.
+        type: string
+        required: false
+      expires_in_one_week:
+        description: Expire seven days after the workflow starts
+        type: boolean
+        default: false
+      upload_target:
+        description: Distribution target
+        type: choice
+        required: true
+        default: telegram-only
+        options:
+          - release-only
+          - telegram-only
+          - both
+          - artifact-only
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      revision: ${{ steps.metadata.outputs.revision }}
+      version: ${{ steps.metadata.outputs.version }}
+      release_epoch: ${{ steps.metadata.outputs.release_epoch }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: It-s-bilibili-ticket-golang/bilibili-ticket-mewtype
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Resolve build metadata
+        id: metadata
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EXPIRES_IN_ONE_WEEK: ${{ inputs.expires_in_one_week }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          revision="$(git rev-parse HEAD)"
+          version="${INPUT_TAG:-nightly+${revision:0:7}}"
+          if [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] ||
+             ! git check-ref-format "refs/tags/$version"; then
+            echo "::error::Invalid release tag"
+            exit 1
+          fi
+
+          release_epoch=""
+          if [[ "$EXPIRES_IN_ONE_WEEK" == "true" ]]; then
+            started_at="$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1" \
+              --jq '.run_started_at')"
+            [[ -n "$started_at" && "$started_at" != "null" ]]
+            release_epoch="$(date -u -d "$started_at" +%s)"
+          fi
+
+          {
+            echo "revision=$revision"
+            echo "version=$version"
+            echo "release_epoch=$release_epoch"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout || 120 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+          - runner: windows-2022
+            platform: windows-amd64
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - runner: macos-15-intel
+            platform: macos-amd64
+            target: x86_64-apple-darwin
+            ext: ""
+            timeout: 180
+          - runner: macos-15
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+            ext: ""
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+      LYRA_LLVM_VERSION: "23.1.6"
+      CARGO_TERM_COLOR: always
+      PYTHONDONTWRITEBYTECODE: "1"
+      BILIBILI_RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Check out CI helpers
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: ci
+
+      - name: Check out Mewtype
+        uses: actions/checkout@v5
+        with:
+          repository: It-s-bilibili-ticket-golang/bilibili-ticket-mewtype
+          ref: ${{ needs.resolve.outputs.revision }}
+          token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+          path: source
+
+      - name: Check out Lyra
+        id: lyra
+        uses: actions/checkout@v5
+        with:
+          repository: hakaioffsec/lyra
+          ref: ${{ vars.LYRA_REF || '1887e61f002d9737d58f46c59cac436116c9bab2' }}
+          persist-credentials: false
+          path: lyra
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Set up Rust and patched LLVM 23
+        if: ${{ matrix.target != 'x86_64-apple-darwin' }}
+        working-directory: lyra
+        env:
+          LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$LYRA_CI_EXPECTED_TARGET" == aarch64-unknown-linux-gnu ]]; then
+            git apply "$GITHUB_WORKSPACE/ci/scripts/lyra-linux-arm64.patch"
+          fi
+          python scripts/setup_ci.py
+
+      - name: Identify the macOS Intel SDK
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        id: intel_sdk
+        run: |
+          set -euo pipefail
+          sdk_id="$( { xcodebuild -version; xcrun --sdk macosx --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "id=$sdk_id" >> "$GITHUB_OUTPUT"
+
+      - name: Cache patched LLVM 23 for macOS Intel
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/lyra-toolchain/private
+          key: llvm-intel-${{ steps.lyra.outputs.commit }}-${{ steps.intel_sdk.outputs.id }}-${{ hashFiles('ci/scripts/build-llvm-intel.py') }}
+
+      - name: Set up Rust and patched LLVM 23 on macOS Intel
+        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+        working-directory: lyra
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          for tool in cmake ninja; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export CC="$(xcrun --find clang)"
+          export CXX="$(xcrun --find clang++)"
+          llvm_prefix="$RUNNER_TEMP/lyra-toolchain/private"
+          # There is no LLVM 23 Homebrew bottle for macOS Intel. Build only X86.
+          python ../ci/scripts/build-llvm-intel.py --jobs 4 \
+            --prefix "$llvm_prefix" --work-dir "$RUNNER_TEMP/lyra-toolchain/build"
+          {
+            echo "SDKROOT=$SDKROOT"
+            echo "CXX=$llvm_prefix/bin/clang++"
+            echo "LLVM_SYS_231_PREFIX=$llvm_prefix"
+            echo "LYRA_LLVM_BIN=$llvm_prefix/bin"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify Rust and LLVM toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          rust_version="$(rustc -vV | tr -d '\r')"
+          printf '%s\n' "$rust_version"
+          grep -Fx "host: $TARGET" <<< "$rust_version"
+          grep -E '^LLVM version: 23\.' <<< "$rust_version"
+          llvm_prefix="${LLVM_SYS_231_PREFIX:?}"
+          if [[ "$EXE_EXT" == .exe ]]; then
+            llvm_prefix="$(cygpath -u "$llvm_prefix")"
+          fi
+          llvm_version="$("$llvm_prefix/bin/llvm-config$EXE_EXT" --version | tr -d '\r')"
+          if [[ "$llvm_version" != "$LYRA_LLVM_VERSION" ]]; then
+            echo "::error::Expected LLVM $LYRA_LLVM_VERSION, found $llvm_version"
+            exit 1
+          fi
+
+      - name: Cache Cargo dependencies and Lyra build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            lyra -> target
+          key: lyra-llvm23-${{ steps.lyra.outputs.commit }}-${{ matrix.target }}
+          cache-bin: "false"
+
+      - name: Build Lyra
+        working-directory: lyra
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bins
+
+      #- name: Run the existing release packager
+      #  working-directory: source
+      #  env:
+      #    TELEMETRY_DSN: ${{ secrets.TELEMETRY_DSN }}
+      #    TELEMETRY_PINNED_SPKI_SHA256: ${{ secrets.TELEMETRY_PINNED_SPKI_SHA256 }}
+      #    TELEMETRY_ENROLLMENT_KEY: ${{ secrets.TELEMETRY_ENROLLMENT_KEY }}
+      #  run: |
+      #    set -euo pipefail
+      #    : "${TELEMETRY_DSN:?Missing TELEMETRY_DSN}"
+      #    : "${TELEMETRY_PINNED_SPKI_SHA256:?Missing TELEMETRY_PINNED_SPKI_SHA256}"
+      #    : "${TELEMETRY_ENROLLMENT_KEY:?Missing TELEMETRY_ENROLLMENT_KEY}"
+#
+      #    unset BILIBILI_RELEASE_EPOCH
+      #    python tooling/package-release.py \
+      #      "$RUNNER_TEMP/mewtype-reference" --edition public
+
+      - name: Enable AES assembly for Lyra on Linux ARM64
+        if: ${{ matrix.target == 'aarch64-unknown-linux-gnu' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          llvm_bin="${LYRA_LLVM_BIN:?Missing patched Lyra LLVM toolchain}"
+          wrapper_bin="$(mktemp -d "$RUNNER_TEMP/lyra-llvm.XXXXXX")"
+          ln -s "$llvm_bin/llc" "$wrapper_bin/llc"
+          ln -s "$llvm_bin/llvm-ar" "$wrapper_bin/llvm-ar"
+
+          cat > "$wrapper_bin/clang" <<'BASH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          for arg in "$@"; do
+            if [[ "$arg" == *.s ]]; then
+              exec "$LYRA_REAL_CLANG" -march=armv8-a+aes "$@"
+            fi
+          done
+          exec "$LYRA_REAL_CLANG" "$@"
+          BASH
+          chmod +x "$wrapper_bin/clang"
+
+          export LYRA_REAL_CLANG="$llvm_bin/clang"
+          printf '.text\n aesimc v0.16b, v0.16b\n' > "$wrapper_bin/check.s"
+          "$wrapper_bin/clang" --target=aarch64-unknown-linux-gnu \
+            -c "$wrapper_bin/check.s" -o "$wrapper_bin/check.o"
+
+          {
+            echo "LYRA_REAL_CLANG=$LYRA_REAL_CLANG"
+            echo "LYRA_LLVM_BIN=$wrapper_bin"
+          } >> "$GITHUB_ENV"
+
+      - name: Install NASM on Windows
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $nasm = Get-Command nasm.exe -ErrorAction SilentlyContinue
+          if ($nasm) {
+            $nasmDir = Split-Path -Parent $nasm.Source
+          } else {
+            $nasmDir = Join-Path $env:ProgramFiles 'NASM'
+          }
+
+          & (Join-Path $nasmDir 'nasm.exe') -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and archive obfuscated binaries
+        working-directory: source
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          EXE_EXT: ${{ matrix.ext }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_EPOCH: ${{ needs.resolve.outputs.release_epoch }}
+          EXPIRES_IN_ONE_WEEK: ${{ inputs.expires_in_one_week }}
+          TELEMETRY_DSN: ${{ secrets.TELEMETRY_DSN }}
+          TELEMETRY_PINNED_SPKI_SHA256: ${{ secrets.TELEMETRY_PINNED_SPKI_SHA256 }}
+          TELEMETRY_ENROLLMENT_KEY: ${{ secrets.TELEMETRY_ENROLLMENT_KEY }}
+        run: |
+          set -euo pipefail
+
+          unset BILIBILI_RELEASE_EPOCH
+          if [[ "$EXPIRES_IN_ONE_WEEK" == "true" ]]; then
+            [[ "$RELEASE_EPOCH" =~ ^[0-9]+$ ]]
+            export BILIBILI_RELEASE_EPOCH="$RELEASE_EPOCH"
+          fi
+
+          export LYRA_BIN="$PWD/../lyra/target/release/lyra$EXE_EXT"
+
+          mkdir -p ../dist/bin ../dist/assets
+          bash tooling/build-lyra.sh "$TARGET" controller \
+            "../dist/bin/controller$EXE_EXT"
+          bash tooling/build-lyra.sh "$TARGET" worker \
+            "../dist/bin/worker$EXE_EXT"
+
+          tar -C ../dist/bin \
+            -czf "../dist/assets/mewtype-${PLATFORM}-${VERSION}.tar.gz" \
+            "controller$EXE_EXT" "worker$EXE_EXT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: mewtype-${{ matrix.platform }}
+          path: dist/assets/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, build]
+    if: ${{ inputs.upload_target != 'artifact-only' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: mewtype-publish-${{ needs.resolve.outputs.version }}
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      REVISION: ${{ needs.resolve.outputs.revision }}
+      RELEASE_EPOCH: ${{ needs.resolve.outputs.release_epoch }}
+
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: mewtype-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf 'Source commit: %s\n' "$REVISION"
+            if [[ -n "$RELEASE_EPOCH" ]]; then
+              printf '\nExpires at %s UTC.\n' \
+                "$(date -u -d "@$((RELEASE_EPOCH + 604800))" '+%Y-%m-%d %H:%M:%S')"
+            fi
+          } > release-notes.md
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.upload_target == 'release-only' || inputs.upload_target == 'both' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$VERSION" == nightly+* ]]; then
+            flags+=(--prerelease)
+          fi
+
+          gh release create "$VERSION" release-assets/*.tar.gz \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Mewtype $VERSION" \
+            --notes-file release-notes.md \
+            "${flags[@]}"
+
+      - name: Publish to Telegram
+        if: ${{ inputs.upload_target == 'telegram-only' || inputs.upload_target == 'both' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          : "${TELEGRAM_BOT_TOKEN:?Missing TELEGRAM_BOT_TOKEN}"
+          : "${TELEGRAM_CHAT_ID:?Missing TELEGRAM_CHAT_ID}"
+
+          api="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
+          message="$(printf 'Mewtype %s\n\n' "$VERSION"; cat release-notes.md)"
+
+          curl --fail --silent --show-error \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$message" \
+            "$api/sendMessage" | jq -e '.ok == true' >/dev/null
+
+          for asset in release-assets/*.tar.gz; do
+            curl --fail --silent --show-error \
+              --form-string "chat_id=$TELEGRAM_CHAT_ID" \
+              --form "document=@$asset" \
+              "$api/sendDocument" | jq -e '.ok == true' >/dev/null
+          done

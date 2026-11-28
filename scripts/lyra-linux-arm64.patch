@@ -1,0 +1,20 @@
+diff --git a/scripts/setup_ci.py b/scripts/setup_ci.py
+--- a/scripts/setup_ci.py
++++ b/scripts/setup_ci.py
+@@ -34,6 +34,7 @@
+ APT_KEY_FINGERPRINT = "6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+ TARGETS = {
+     ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
++    ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+     ("Darwin", "arm64"): "aarch64-apple-darwin",
+     ("Windows", "amd64"): "x86_64-pc-windows-msvc",
+ }
+@@ -94,7 +95,7 @@ def install_linux(temp: Path) -> Path:
+     run("sudo", "install", "-m", "644", str(key), "/usr/share/keyrings/apt-llvm.asc")
+     source = temp / "apt-llvm.list"
+     source.write_text(
+-        "deb [arch=amd64 signed-by=/usr/share/keyrings/apt-llvm.asc] "
++        f"deb [arch={run('dpkg', '--print-architecture', capture=True)} signed-by=/usr/share/keyrings/apt-llvm.asc] "
+         f"https://apt.llvm.org/noble/ llvm-toolchain-noble-{LLVM_MAJOR} main\n",
+         encoding="utf-8",
+     )
