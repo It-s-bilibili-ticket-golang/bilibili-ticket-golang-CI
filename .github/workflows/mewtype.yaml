@@ -352,9 +352,15 @@ jobs:
           bash tooling/build-lyra.sh "$TARGET" worker \
             "../dist/bin/worker$EXE_EXT"
 
+          guide="../dist/bin/USER-GUIDE.md"
+          if [[ ! -f "$guide" || ! -s "$guide" ]]; then
+            echo "::error::Missing or empty $guide. Check that the selected source_ref includes the user guide changes."
+            exit 1
+          fi
+
           tar -C ../dist/bin \
             -czf "../dist/assets/mewtype-${PLATFORM}-${VERSION}.tar.gz" \
-            "controller$EXE_EXT" "worker$EXE_EXT"
+            "controller$EXE_EXT" "worker$EXE_EXT" USER-GUIDE.md
 
       - name: Show BoringSSL CMake errors on Linux
         if: ${{ failure() && runner.os == 'Linux' }}
