@@ -364,12 +364,23 @@ jobs:
               -exec grep -Eh 'fatal error:|error:|undefined reference|CMAKE_HAVE_LIBC_PTHREAD' {} + || true
           fi
 
-      - uses: actions/upload-artifact@v5
-        if: ${{ inputs.upload_target != 'validate-only' }}
+      - name: Upload retained build artifact
+        if: ${{ inputs.upload_target == 'artifact-only' }}
+        uses: actions/upload-artifact@v5
         with:
           name: mewtype-${{ matrix.platform }}
           path: dist/assets/*.tar.gz
           if-no-files-found: error
+
+      - name: Stage archive for publishing
+        if: ${{ inputs.upload_target == 'release-only' || inputs.upload_target == 'telegram-only' || inputs.upload_target == 'both' }}
+        uses: actions/upload-artifact@v5
+        with:
+          name: mewtype-stage-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: dist/assets/*.tar.gz
+          if-no-files-found: error
+          # The cleanup workflow deletes these after the run; this is a fallback.
+          retention-days: 1
 
   publish:
     needs: [resolve, build]
@@ -388,9 +399,20 @@ jobs:
     steps:
       - uses: actions/download-artifact@v5
         with:
-          pattern: mewtype-*
+          pattern: mewtype-stage-${{ github.run_attempt }}-*
           path: release-assets
           merge-multiple: true
+
+      - name: Verify all publishing archives are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          for platform in linux-amd64 linux-arm64 windows-amd64 macos-amd64 macos-arm64; do
+            if [[ ! -s "release-assets/mewtype-${platform}-${VERSION}.tar.gz" ]]; then
+              echo "::error::Missing archive for $platform. Start a new run or use Re-run all jobs; staging is not retained across attempts."
+              exit 1
+            fi
+          done
 
       - name: Generate release notes
         shell: bash

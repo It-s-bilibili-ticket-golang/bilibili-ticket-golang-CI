@@ -1,0 +1,46 @@
+name: Clean Mewtype publishing artifacts
+
+on:
+  workflow_run:
+    workflows: [Build and release Mewtype]
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: mewtype-artifact-cleanup-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Delete temporary publishing artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ || ! "$RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid triggering run ID or attempt."
+            exit 1
+          fi
+
+          ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -r --arg prefix "mewtype-stage-$RUN_ATTEMPT-" \
+              '.artifacts[] | select(.name | startswith($prefix)) | .id')"
+
+          failed=0
+          while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            if gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; then
+              echo "Deleted publishing artifact $id from run $RUN_ID (attempt $RUN_ATTEMPT)."
+            else
+              failed=1
+            fi
+          done <<< "$ids"
+          exit "$failed"
