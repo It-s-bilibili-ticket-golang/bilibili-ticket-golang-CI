@@ -1,0 +1,23 @@
+diff --git a/scripts/build_llvm.py b/scripts/build_llvm.py
+--- a/scripts/build_llvm.py
++++ b/scripts/build_llvm.py
+@@ -155,10 +155,18 @@
+     return {
+         "cxxflags": config(prefix, "--cxxflags"), "ldflags": config(prefix, "--ldflags"),
+         "system_libs": config(prefix, "--link-static", "--system-libs"),
+-        "build_mode": config(prefix, "--build-mode"),
++        "build_mode": canonical_build_mode(config(prefix, "--build-mode")),
+         "assertions": config(prefix, "--assertion-mode"),
+         "rtti": config(prefix, "--has-rtti"), "host_target": config(prefix, "--host-target"),
+     }
++
++
++def canonical_build_mode(mode):
++    # Official Linux LLVM bundles report RELEASE while distro builds can report Release.
++    for expected in ("Release", "RelWithDebInfo", "MinSizeRel"):
++        if mode.upper() == expected.upper():
++            return expected
++    return mode
+ 
+ 
+ def replacement_flags(metadata, windows):

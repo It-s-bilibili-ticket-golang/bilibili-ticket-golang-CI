@@ -173,6 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Linux ]]; then
+            git apply ../ci/scripts/lyra-build-mode-case.patch
             python ../ci/scripts/setup-llvm-linux.py
           else
             python scripts/setup_ci.py
