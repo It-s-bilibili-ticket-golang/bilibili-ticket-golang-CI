@@ -117,6 +117,7 @@ jobs:
             platform: macos-arm64
             target: aarch64-apple-darwin
             ext: ""
+            timeout: 180
     defaults:
       run:
         shell: bash
@@ -164,21 +165,22 @@ jobs:
         run: |
           echo "MEWTYPE_NATIVE_PATH=$PATH" >> "$GITHUB_ENV"
 
-      - name: Set up Rust and patched LLVM 23
-        if: ${{ matrix.target != 'x86_64-apple-darwin' }}
+      - name: Set up Rust and patched LLVM 23 on Linux and Windows
+        if: ${{ runner.os != 'macOS' }}
         working-directory: lyra
         env:
           LYRA_CI_EXPECTED_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          if [[ "$LYRA_CI_EXPECTED_TARGET" == aarch64-unknown-linux-gnu ]]; then
-            git apply "$GITHUB_WORKSPACE/ci/scripts/lyra-linux-arm64.patch"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python ../ci/scripts/setup-llvm-linux.py
+          else
+            python scripts/setup_ci.py
           fi
-          python scripts/setup_ci.py
 
-      - name: Identify the macOS Intel SDK
-        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
-        id: intel_sdk
+      - name: Identify the macOS SDK
+        if: ${{ runner.os == 'macOS' }}
+        id: macos_sdk
         run: |
           set -euo pipefail
           sdk_id="$( { xcodebuild -version; xcrun --sdk macosx --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)"
@@ -189,10 +191,18 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/lyra-toolchain/private
-          key: llvm-intel-${{ steps.lyra.outputs.commit }}-${{ steps.intel_sdk.outputs.id }}-${{ hashFiles('ci/scripts/build-llvm-intel.py') }}
+          key: llvm-intel-${{ steps.lyra.outputs.commit }}-${{ steps.macos_sdk.outputs.id }}-${{ hashFiles('ci/scripts/build-llvm-intel.py') }}
 
-      - name: Set up Rust and patched LLVM 23 on macOS Intel
-        if: ${{ matrix.target == 'x86_64-apple-darwin' }}
+      - name: Restore patched LLVM 23 for macOS ARM64
+        if: ${{ matrix.target == 'aarch64-apple-darwin' }}
+        id: macos_arm_llvm
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/lyra-toolchain/private
+          key: llvm-arm64-${{ steps.lyra.outputs.commit }}-${{ steps.macos_sdk.outputs.id }}-${{ hashFiles('ci/scripts/build-llvm-macos-arm64.py') }}
+
+      - name: Set up Rust and patched LLVM 23 on macOS
+        if: ${{ runner.os == 'macOS' }}
         working-directory: lyra
         run: |
           set -euo pipefail
@@ -204,9 +214,18 @@ jobs:
           export CC="$(xcrun --find clang)"
           export CXX="$(xcrun --find clang++)"
           llvm_prefix="$RUNNER_TEMP/lyra-toolchain/private"
-          # There is no LLVM 23 Homebrew bottle for macOS Intel. Build only X86.
-          python ../ci/scripts/build-llvm-intel.py --jobs 4 \
-            --prefix "$llvm_prefix" --work-dir "$RUNNER_TEMP/lyra-toolchain/build"
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            builder=build-llvm-macos-arm64.py
+          else
+            builder=build-llvm-intel.py
+          fi
+          if ! python "../ci/scripts/$builder" --jobs 4 \
+            --prefix "$llvm_prefix" --work-dir "$RUNNER_TEMP/lyra-toolchain/build"; then
+            for log in "$llvm_prefix"/logs/*.log; do
+              if [[ -f "$log" ]]; then tail -n 35 "$log"; fi
+            done
+            exit 1
+          fi
           {
             echo "SDKROOT=$SDKROOT"
             echo "CXX=$llvm_prefix/bin/clang++"
@@ -233,6 +252,13 @@ jobs:
             echo "::error::Expected LLVM $LYRA_LLVM_VERSION, found $llvm_version"
             exit 1
           fi
+
+      - name: Save patched LLVM 23 for macOS ARM64
+        if: ${{ matrix.target == 'aarch64-apple-darwin' && steps.macos_arm_llvm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/lyra-toolchain/private
+          key: ${{ steps.macos_arm_llvm.outputs.cache-primary-key }}
 
       - name: Cache Cargo dependencies and Lyra build
         uses: Swatinem/rust-cache@v2
